@@ -48,6 +48,12 @@ hl.bind("SUPER + F11",         hl.dsp.exec_cmd("~/.local/bin/gpu-status"))
 hl.bind("SUPER + SHIFT + F11", hl.dsp.exec_cmd("~/.local/bin/gpu-toggle"))
 
 hl.config({
+    -- The panel is SDR (8-bit, srgb). With auto-HDR on, fullscreen video that tags itself HDR
+    -- (Chrome on Hulu) flips the output to HDR and comes out washed out.
+    render = {
+        cm_auto_hdr = 0,
+    },
+
     input = {
         touchpad = {
             natural_scroll       = true,
