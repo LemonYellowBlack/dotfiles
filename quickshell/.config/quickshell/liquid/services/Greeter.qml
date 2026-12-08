@@ -108,10 +108,14 @@ Singleton {
         command: ["getent", "passwd", root.user]
         stdout: StdioCollector { onStreamFinished: { const f = text.trim().split(":"); if (f.length >= 7 && f[6]) root.shell = f[6]; } }
     }
+    // greetd doesn't exec the command as a list: it joins it with spaces into one line for
+    // /bin/sh ("... . $HOME/.profile; exec <cmd>"), so each word has to be quoted for sh.
+    function shQuote(word) { return "'" + word.replace(/'/g, "'\\''") + "'"; }
+    readonly property string sessionScript:
+        "printf '\\033[H\\033[2J\\033[3J'; exec start-hyprland >\"$XDG_RUNTIME_DIR/session.log\" 2>&1"
     function start() {
         if (!live) { Qt.quit(); return; }
-        Greetd.launch([shell, "-l", "-c",
-                       "printf '\\033[H\\033[2J\\033[3J'; exec start-hyprland >\"$XDG_RUNTIME_DIR/session.log\" 2>&1"],
+        Greetd.launch([shell, "-l", "-c", sessionScript].map(shQuote),
                       ["XDG_SESSION_TYPE=wayland", "XDG_SESSION_DESKTOP=Hyprland", "XDG_CURRENT_DESKTOP=Hyprland"], true);
     }
 
