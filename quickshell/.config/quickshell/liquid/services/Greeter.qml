@@ -98,7 +98,10 @@ Singleton {
     Timer { id: outro; interval: 420; onTriggered: { root.leaving = true; launch.restart(); } }
     Timer { id: launch; interval: 400; onTriggered: root.start() }
 
-    // The session is the user's login shell starting Hyprland, as logging in at the TTY did.
+    // The session is the user's login shell starting Hyprland, as logging in at the TTY did. Its
+    // output goes to a file, not tty1: the console shows between the greeter and the session, and
+    // on log out, and Hyprland's banner and debug lines would show there. The clear wipes the text
+    // an earlier session left.
     property string shell: "/bin/sh"
     Process {
         running: true
@@ -107,7 +110,8 @@ Singleton {
     }
     function start() {
         if (!live) { Qt.quit(); return; }
-        Greetd.launch([shell, "-l", "-c", "exec start-hyprland"],
+        Greetd.launch([shell, "-l", "-c",
+                       "printf '\\033[H\\033[2J\\033[3J'; exec start-hyprland >\"$XDG_RUNTIME_DIR/session.log\" 2>&1"],
                       ["XDG_SESSION_TYPE=wayland", "XDG_SESSION_DESKTOP=Hyprland", "XDG_CURRENT_DESKTOP=Hyprland"], true);
     }
 
