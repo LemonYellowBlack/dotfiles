@@ -36,13 +36,13 @@ alias pwroff='shutdown now'
 # credentials only exist between `work` (signs in if needed) and `workdone`.
 function work() {
     aws sts get-caller-identity --profile work &>/dev/null \
-        || aws login --profile work || return
+        || aws sso login --profile work || return
     aws ec2 start-instances --region us-east-1 --instance-ids i-0eb6a4da2cf5ec290 --profile work
     aws ssm start-session --region us-east-1 --target i-0eb6a4da2cf5ec290 --profile work
 }
 
 function workdone() {
-    aws logout --profile work && echo "work AWS credentials cleared"
+    aws sso logout --profile work && echo "work AWS credentials cleared"
 }
 
 # Yazi shell wrapper (cd on quit)
@@ -136,6 +136,16 @@ tag() {
     esac
 }
 
+# --worktree refuses to run until the folder's trust dialog has been accepted, so a
+# repo that isn't trusted yet (no hasTrustDialogAccepted in ~/.claude.json for $PWD
+# or the repo root) gets a plain session first, which shows the dialog.
+_claude_trusted() {
+  local top=$(git rev-parse --show-toplevel 2>/dev/null)
+  jq -e --arg a "$PWD" --arg b "$top" \
+    '.projects // {} | (.[$a].hasTrustDialogAccepted // false) or (.[$b].hasTrustDialogAccepted // false)' \
+    ~/.claude.json &>/dev/null
+}
+
 # Start interactive Claude Code sessions in their own git worktree (claude --worktree)
 # when launched from a repo's main checkout. Passes straight through for resumes,
 # -p/--print, --bg, explicit -w, subcommands, already-linked worktrees, and
@@ -150,7 +160,8 @@ claude() {
   case $1 in agents|attach|mcp|plugin|doctor|update|setup-token) command claude "$@"; return ;; esac
   if git rev-parse --is-inside-work-tree &>/dev/null \
      && [[ $(git rev-parse --path-format=absolute --git-dir) == $(git rev-parse --path-format=absolute --git-common-dir) ]] \
-     && [[ -z $CLAUDE_NO_WT ]]; then
+     && [[ -z $CLAUDE_NO_WT ]] \
+     && _claude_trusted; then
     command claude --worktree "$@"
   else
     command claude "$@"
