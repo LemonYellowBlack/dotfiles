@@ -98,24 +98,12 @@ Singleton {
     Timer { id: outro; interval: 420; onTriggered: { root.leaving = true; launch.restart(); } }
     Timer { id: launch; interval: 400; onTriggered: root.start() }
 
-    // The session is the user's login shell starting Hyprland, as logging in at the TTY did. Its
-    // output goes to a file, not tty1: the console shows between the greeter and the session, and
-    // on log out, and Hyprland's banner and debug lines would show there. The clear wipes the text
-    // an earlier session left.
-    property string shell: "/bin/sh"
-    Process {
-        running: true
-        command: ["getent", "passwd", root.user]
-        stdout: StdioCollector { onStreamFinished: { const f = text.trim().split(":"); if (f.length >= 7 && f[6]) root.shell = f[6]; } }
-    }
-    // greetd doesn't exec the command as a list: it joins it with spaces into one line for
-    // /bin/sh ("... . $HOME/.profile; exec <cmd>"), so each word has to be quoted for sh.
-    function shQuote(word) { return "'" + word.replace(/'/g, "'\\''") + "'"; }
-    readonly property string sessionScript:
-        "printf '\\033[H\\033[2J\\033[3J'; exec start-hyprland >\"$XDG_RUNTIME_DIR/session.log\" 2>&1"
+    // The session: boot/greeter/session, whose path greeter/start exports. It's one word on
+    // purpose; greetd joins the command into a single sh line, so the logic lives in that script.
+    readonly property string session: Quickshell.env("LIQUID_SESSION") || ""
     function start() {
         if (!live) { Qt.quit(); return; }
-        Greetd.launch([shell, "-l", "-c", sessionScript].map(shQuote),
+        Greetd.launch([session || "start-hyprland"],
                       ["XDG_SESSION_TYPE=wayland", "XDG_SESSION_DESKTOP=Hyprland", "XDG_CURRENT_DESKTOP=Hyprland"], true);
     }
 

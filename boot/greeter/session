@@ -1,0 +1,18 @@
+#!/bin/sh
+# The session greetd starts once someone logs in at the greeter: their login shell (so .zshenv,
+# .zprofile and the rest load as at a console login) running Hyprland. greeter/start exports this
+# file's path as LIQUID_SESSION and Greeter.qml hands greetd just that one word.
+#
+# Keep the logic here, not in the QML: greetd doesn't exec its command as a list, it joins the
+# words with spaces into one /bin/sh line, so anything with spaces or quotes in it comes apart.
+#
+# tty1 shows between the greeter and the session and after log out, so it's cleared first and
+# Hyprland's banner and debug output go to a file instead of onto it.
+# Check without logging in: LIQUID_SESSION_CMD=true boot/greeter/session; echo $?
+
+printf '\033[H\033[2J\033[3J'
+
+shell=$(getent passwd "$(id -un)" | cut -d: -f7)
+log="${XDG_RUNTIME_DIR:-/tmp}/session.log"
+
+exec "${shell:-/bin/sh}" -l -c "exec ${LIQUID_SESSION_CMD:-start-hyprland}" >"$log" 2>&1

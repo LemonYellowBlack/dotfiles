@@ -39,12 +39,17 @@ There is no build or test suite. Reload what you touched:
   quarter of the 4K layout. Take screenshots with grim while it runs.
   The greeter previews with `qs -p ~/.config/quickshell/liquid/greeter.qml`; the outro with
   `qs -c liquid ipc call shell leave preview`.
+  The session a login starts is `boot/greeter/session`; `LIQUID_SESSION_CMD=true
+  boot/greeter/session` runs it end to end without starting Hyprland.
 
 ## Don't
 
 - Lock the real session to test the lock screen; use `qs -c liquid ipc call lock preview`.
 - Start or restart `greetd` from a session: it takes tty1, and the session on it goes with it.
   `shell leave` with anything but `preview` really logs out, restarts or shuts down.
+- Build shell command strings in QML (or anywhere a command passes through another shell).
+  greetd joins its command into one `sh` line, so a quoted script comes apart. Put the logic in a
+  script file and pass its path.
 - Commit generated theme output, or a `theme/hosts/<host>.toml` change unless the pick is meant
   to stick.
 
