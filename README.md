@@ -121,6 +121,11 @@ both. It runs as greetd's `greeter` user, so it relies on your home, `~/.config`
 being world-readable, as they are now. If it ever won't come up, Ctrl+Alt+F2 gives a text login
 to run `undo` from. The kernel line hides the console cursor everywhere, the TTYs too.
 
+Both Hyprlands, the greeter's and the session's, start with `boot/greeter/bin` first on `PATH`. Its
+`lspci` answers the one call Hyprland makes while starting without waking the powered-off NVIDIA
+GPU, which held every boot, login and logout on a black screen for 1.5 to 3 seconds. Any other
+`lspci` passes straight through. The session's own output goes to `$XDG_RUNTIME_DIR/session.log`.
+
 ## Zen
 
 Zen keeps its settings in a profile folder with a random name (`~/.config/zen/ezewh6oe.Default

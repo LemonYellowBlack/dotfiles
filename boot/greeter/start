@@ -19,6 +19,9 @@ mkdir -p "$XDG_CACHE_HOME" "$XDG_STATE_HOME" "$XDG_DATA_HOME" "$XDG_CONFIG_HOME"
 # Hyprland starts and after it hands over.
 printf '\033[H\033[2J\033[3J'
 
+# bin/ holds an lspci that keeps Hyprland's start from waking the sleeping NVIDIA GPU (see it).
+export PATH="$here/bin:$PATH"
+
 export LIQUID_SESSION="$here/session"
 export LIQUID_GREETER="$LIQUID_HOME/.config/quickshell/liquid/greeter.qml"
 exec Hyprland --config "$here/hyprland.lua" >"$XDG_RUNTIME_DIR/greeter.log" 2>&1

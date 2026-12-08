@@ -1,0 +1,46 @@
+#!/bin/sh
+# lspci, for the one call Hyprland makes while it starts. boot/greeter/start and boot/greeter/session
+# put this directory first on PATH for the greeter's Hyprland and the session's.
+#
+# Before anything else, Hyprland runs `lspci -vnn | grep -E '(VGA|Display|3D)'`, only to log the
+# GPUs. Reading a PCI device's config while it's powered off (D3cold) makes the kernel power it on
+# first, and this XPS's sleeping NVIDIA card takes 1.5 to 3 seconds to come up: time spent with the
+# screen black at every boot, login and logout. So for that call, the GPUs that are awake are listed
+# by the real lspci, and those asleep from sysfs, which doesn't wake them. (`hyprctl systeminfo`
+# and Hyprland's crash reports come through the same call, so they show the sleeping card that way.)
+#
+# Every other lspci goes straight to /usr/bin/lspci, including yours in a terminal (Hyprland's
+# children inherit this PATH). Check: `boot/greeter/bin/lspci -vnn` prints what /usr/bin/lspci does.
+
+real=/usr/bin/lspci
+
+# Hyprland's call: exactly `-vnn`, from the sh running its pipeline, whose parent is Hyprland.
+hyprland_called() {
+    [ "$#" -eq 1 ] && [ "$1" = -vnn ] || return 1
+    stat=$(cat "/proc/$PPID/stat" 2>/dev/null) || return 1
+    rest=${stat##*) }            # after "pid (comm) ": state, ppid, ...
+    grandparent=${rest#* }
+    grandparent=${grandparent%% *}
+    [ "$(cat "/proc/$grandparent/comm" 2>/dev/null)" = Hyprland ]
+}
+hyprland_called "$@" || exec "$real" "$@"
+
+for dev in /sys/bus/pci/devices/*; do
+    read -r class < "$dev/class"
+    case $class in
+        0x0300*) kind="VGA compatible controller" ;;
+        0x0302*) kind="3D controller" ;;
+        0x0380*) kind="Display controller" ;;
+        *) continue ;;
+    esac
+    slot=${dev##*/}
+    if [ "$(cat "$dev/power_state" 2>/dev/null)" = D3cold ]; then
+        read -r vendor < "$dev/vendor"
+        read -r device < "$dev/device"
+        code=${class#0x}
+        printf '%s %s [%s]: [%s:%s], powered off and not read (reading it would wake it)\n' \
+            "${slot#0000:}" "$kind" "${code%??}" "${vendor#0x}" "${device#0x}"
+    else
+        "$real" -vnn -s "$slot"
+    fi
+done

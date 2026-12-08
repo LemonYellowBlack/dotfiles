@@ -12,6 +12,10 @@
 
 printf '\033[H\033[2J\033[3J'
 
+# bin/ holds an lspci that keeps Hyprland's start from waking the sleeping NVIDIA GPU (see it).
+here=$(dirname "$(readlink -f "$0")")
+export PATH="$here/bin:$PATH"
+
 shell=$(getent passwd "$(id -un)" | cut -d: -f7)
 log="${XDG_RUNTIME_DIR:-/tmp}/session.log"
 
