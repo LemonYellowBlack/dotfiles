@@ -5,6 +5,17 @@
 -- HiDPI internal panel. Unknown-1 is a phantom output this machine advertises.
 hl.monitor({ output = "", mode = "preferred", position = "auto", scale = 2 })
 hl.monitor({ output = "Unknown-1", disabled = true })
+-- Pinned, not auto: auto pushes the panel to the right of the headless output below, edge to
+-- edge, and the cursor can then wander onto a screen nobody can see.
+hl.monitor({ output = "eDP-1", mode = "preferred", position = "0x0", scale = 2 })
+
+-- A screen nobody looks at, for Claude's Chrome on workspace 10. A window on a hidden workspace
+-- stops drawing, so its screenshots hang; here it keeps drawing, well clear of the panel's edge.
+hl.monitor({ output = "claude", mode = "1600x1000", position = "8000x0", scale = 1 })
+hl.workspace_rule({ workspace = "10", monitor = "claude", default = true, persistent = true })
+hl.on("hyprland.start", function()
+    hl.exec_cmd("hyprctl output create headless claude")
+end)
 
 -- GPU vendor env for hardware video accel. This is an Optimus laptop — the
 -- Intel iGPU drives the display by default (NVIDIA is on-demand via the PRIME
