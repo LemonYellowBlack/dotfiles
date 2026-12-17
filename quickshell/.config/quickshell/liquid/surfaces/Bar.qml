@@ -95,6 +95,15 @@ Item {
             }
         }
 
+        // A key while the Bitwarden vault is unlocked; a click shows it in the launcher.
+        Pill {
+            pad: 9
+            visible: Vault.unlocked
+            active: root.on("launcher") && Apps.mode === "bw"
+            onClicked: Vault.toggle()
+            Icon { path: Icons.key; size: 15; stroke: 2; color: Theme.highlight }
+        }
+
         Pill {
             id: vitals
             pad: 8

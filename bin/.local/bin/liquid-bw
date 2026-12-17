@@ -1,0 +1,79 @@
+#!/bin/bash
+# liquid-bw — the Liquid launcher's bw mode (quickshell services/Vault.qml) talking to the
+# Bitwarden CLI. The shell keeps the session key in memory and passes it in as BW_SESSION; the
+# master password arrives on stdin. Neither is ever an argument, which any program can read in
+# /proc. Each command answers on stdout: what was asked for, or one `error: why` line.
+#
+#   liquid-bw unlock          master password on stdin → the session key, then the index
+#   liquid-bw sync            pull the vault from the server, then the index
+#   liquid-bw copy FIELD ID   the password, notes or totp of item ID → the clipboard
+#   liquid-bw lock            lock the vault (a terminal's BW_SESSION stops working too)
+#
+# The index is one JSON line of logins and secure notes with no secret in it: id, name, type
+# (1 login, 2 note), username, the first URI, and whether there's a 2FA key.
+set -u -o pipefail
+
+log=$(mktemp -p "${XDG_RUNTIME_DIR:-/tmp}" liquid-bw.XXXXXX) || exit 1
+trap 'rm -f "$log"' EXIT
+
+# --nointeraction: a locked vault has to fail, not sit waiting for a password nobody will type.
+bw() { timeout 60 /usr/bin/bw --nointeraction "$@" 2>>"$log"; }
+
+# bw's own complaint (its last line), unless the caller has a better one.
+fail() {
+    local why
+    why=$(awk 'NF { l = $0 } END { print l }' "$log")
+    echo "error: ${1:-${why:-bw failed}}"
+    exit 1
+}
+
+index() {
+    bw list items | jq -c '[.[] | select(.type == 1 or .type == 2) | {
+        id, name, type,
+        user: (.login.username // ""),
+        uri: ((.login.uris // [])[0].uri // ""),
+        totp: ((.login.totp // "") != "")
+    }] | sort_by(.name // "" | ascii_downcase)' || fail
+}
+
+case "${1:-}" in
+unlock)
+    # bw reads the first line. Given nothing at all, it exits 0 without a word; a wrong password
+    # comes back as a decryption error from its crypto library.
+    key=$(bw unlock --passwordfile /dev/stdin --raw) || {
+        grep -q -e 'decryption operation failed' -e 'Invalid master password' "$log" && fail "wrong master password"
+        fail
+    }
+    [ -n "$key" ] || fail "no password reached bw"
+    printf '%s\n' "$key"
+    export BW_SESSION=$key
+    index
+    ;;
+sync)
+    bw sync >/dev/null || fail
+    index
+    ;;
+copy)
+    case "${2:-}" in password | notes | totp) ;; *) fail "can't copy ${2:-nothing}" ;; esac
+    [[ ${3:-} =~ ^[0-9a-f-]{36}$ ]] || fail "not an item id"
+    secret=$(bw get "$2" "$3") || fail
+    [ -n "$secret" ] || fail "that item has no $2"
+    # Marked sensitive, so cliphist leaves it out of the history. wl-clip-persist (hyprland.lua)
+    # keeps a copy alive after wl-copy exits, so expiring it takes copying something over it.
+    printf '%s' "$secret" | wl-copy --sensitive || fail "wl-copy failed"
+    LIQUID_BW_SUM=$(printf '%s' "$secret" | sha256sum) setsid -f "$0" expire </dev/null >/dev/null 2>&1
+    echo ok
+    ;;
+expire)
+    # Started by copy, on its own: 30 s on, empty the clipboard if it still holds that secret.
+    sleep 30
+    [ "$(wl-paste -n 2>/dev/null | sha256sum)" = "${LIQUID_BW_SUM:-}" ] && wl-copy --sensitive ""
+    ;;
+lock)
+    bw lock >/dev/null || fail
+    ;;
+*)
+    echo "usage: liquid-bw unlock | sync | copy password|notes|totp ID | lock" >&2
+    exit 2
+    ;;
+esac

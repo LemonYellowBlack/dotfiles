@@ -218,6 +218,12 @@ on a new machine, add them with `sudo visudo -f /etc/sudoers.d/dotfiles`:
   `qs -c liquid ipc call lock preview` shows it in an ordinary window, with the real password
   check, that Esc closes. If the shell dies while locked, the session stays locked: from a TTY,
   `hyprctl --instance 0 dispatch 'hl.dsp.exec_cmd("hyprlock")'` starts hyprlock to unlock with.
+- **The launcher's `bw` mode (SUPER P) works the Bitwarden CLI** through `bin/liquid-bw`, so `bw
+  login` has to have happened once in a terminal. The shell keeps the session key in memory only,
+  and `bw` holds one unlocked session at a time: unlocking from the launcher stops a terminal's
+  `BW_SESSION` working, and locking from either side (or the screen lock, or 15 idle minutes) locks
+  both. A copied secret is marked sensitive, so cliphist leaves it out; `wl-clip-persist` would keep
+  it past wl-copy, so `liquid-bw` copies an empty string over it 30 s later if it's still there.
 - **The homelab drawer runs `bin/labstatus` on hotdog**, over SSH from the XPS, so hotdog needs
   `bin` stowed and the XPS needs an SSH key it can use without a prompt.
 - **`pspg`'s theme uses colour *names*, not hex — keep it that way.** pspg
