@@ -18,6 +18,10 @@ Singleton {
     readonly property int down: data ? data.containers.filter(c => c.state !== "running").length
                                        + data.units.filter(u => u.state === "failed").length : 0
 
+    // Timer jobs with no success for longer than their schedule allows, or whose timer is off.
+    readonly property int late: data ? (data.jobs || []).filter(j => j.overdue || j.stopped).length : 0
+    function job(name) { return data ? (data.jobs || []).find(j => j.name === name) || null : null; }
+
     property real started: 0
     Process {
         id: fetch

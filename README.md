@@ -225,7 +225,9 @@ on a new machine, add them with `sudo visudo -f /etc/sudoers.d/dotfiles`:
   both. A copied secret is marked sensitive, so cliphist leaves it out; `wl-clip-persist` would keep
   it past wl-copy, so `liquid-bw` copies an empty string over it 30 s later if it's still there.
 - **The homelab drawer runs `bin/labstatus` on hotdog**, over SSH from the XPS, so hotdog needs
-  `bin` stowed and the XPS needs an SSH key it can use without a prompt.
+  `bin` stowed and the XPS needs an SSH key it can use without a prompt. A timer's job shows as
+  overdue, and turns the pill's dot yellow, when the journal has no success for longer than its
+  schedule allows; a new timer in `~/.config/systemd/user` is picked up by itself.
 - **`pspg`'s theme uses colour *names*, not hex — keep it that way.** pspg
   renders hex by reassigning 256-colour palette slots from 64 up, via the
   terminfo `initc` capability (an `OSC 4` sequence). Nvim's built-in terminal

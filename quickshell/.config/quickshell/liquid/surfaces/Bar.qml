@@ -119,7 +119,7 @@ Item {
             onClicked: root.hang("homelab", lab)
             Rectangle {
                 implicitWidth: 8; implicitHeight: 8; radius: 4
-                color: Lab.ok ? (Lab.down > 0 ? Theme.warning : Theme.success) : (Lab.error ? Theme.danger : Theme.textFaint)
+                color: Lab.ok ? (Lab.down + Lab.late > 0 ? Theme.warning : Theme.success) : (Lab.error ? Theme.danger : Theme.textFaint)
             }
             T { text: Host.labName; color: Theme.textAlt }
         }

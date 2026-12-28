@@ -19,8 +19,17 @@ Drawer {
     // compose names like "stt-stt-1" read better as "stt"
     function tidy(n) { n = n.replace(/-\d+$/, ""); const h = n.split("-"); return h.length === 2 && h[0] === h[1] ? h[0] : n; }
     readonly property var services: d ? d.containers.map(c => ({ name: tidy(c.name), kind: "docker", ok: c.state === "running" && c.health !== "unhealthy", warn: c.health === "unhealthy", note: c.status }))
-        .concat(d.units.filter(u => !u.name.startsWith("github-runner@")).map(u => ({ name: u.name.replace(/^app-dev\.lizardbyte\.app\./, "").toLowerCase(), kind: "unit",
-            ok: u.state === "active", idle: u.state === "inactive", warn: false, note: u.state + (u.sub && u.sub !== u.state ? " · " + u.sub : "") }))) : []
+        .concat(d.units.filter(u => !u.name.startsWith("github-runner@")).map(u => {
+            const j = Lab.job(u.name), late = j !== null && (j.overdue || j.stopped);
+            return { name: u.name.replace(/^app-dev\.lizardbyte\.app\./, "").toLowerCase(), kind: j ? "job" : "unit",
+                ok: u.state === "active", idle: u.state === "inactive" && !late, warn: late && u.state !== "failed",
+                note: j ? jobNote(u, j) : u.state + (u.sub && u.sub !== u.state ? " · " + u.sub : "") };
+        })) : []
+    function jobNote(u, j) {
+        const ran = j.last ? "last succeeded " + ago(d.now - j.last) : "has never succeeded";
+        return (u.state === "failed" ? "failed · " : j.stopped ? "timer is off · " : j.overdue ? "overdue · " : "") + ran;
+    }
+    function ago(s) { const m = Math.floor(s / 60); return m < 1 ? "just now" : m < 60 ? m + "m ago" : m < 2880 ? Math.floor(m / 60) + "h ago" : Math.floor(m / 1440) + "d ago"; }
     readonly property var runners: d ? d.units.filter(u => u.name.startsWith("github-runner@")) : []
     function dur(s) { const m = Math.floor(s / 60); return Math.floor(m / 1440) + "d " + Math.floor((m % 1440) / 60) + "h"; }
 
@@ -29,7 +38,7 @@ Drawer {
         spacing: 12
         Rectangle {
             implicitWidth: 10; implicitHeight: 10; radius: 5
-            color: Lab.ok ? (Lab.down > 0 ? Theme.warning : Theme.success) : (Lab.error ? Theme.danger : Theme.textFaint)
+            color: Lab.ok ? (Lab.down + Lab.late > 0 ? Theme.warning : Theme.success) : (Lab.error ? Theme.danger : Theme.textFaint)
             SequentialAnimation on opacity { running: root.shown && Lab.ok; loops: Animation.Infinite; NumberAnimation { to: 0.35; duration: 1100 } NumberAnimation { to: 1; duration: 1100 } }
         }
         ColumnLayout {
@@ -120,7 +129,7 @@ Drawer {
         visible: root.services.length > 0
         Layout.fillWidth: true
         spacing: 8
-        Label { Layout.fillWidth: true; text: "services · " + root.services.filter(s => s.ok).length + " up"; note: Lab.down > 0 ? Lab.down + " down" : "docker + systemd --user" }
+        Label { Layout.fillWidth: true; text: "services · " + root.services.filter(s => s.ok).length + " up"; note: [Lab.down > 0 ? Lab.down + " down" : "", Lab.late > 0 ? Lab.late + " overdue" : ""].filter(t => t).join(" · ") || "docker + systemd --user" }
         GridLayout {
             Layout.fillWidth: true
             columns: 3

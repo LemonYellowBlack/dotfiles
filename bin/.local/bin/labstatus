@@ -1,7 +1,7 @@
 #!/bin/bash
 # labstatus — one JSON snapshot of the homelab for the Liquid shell's homelab drawer: the GPU and
-# who holds it, compose containers, the user services under ~/.config/systemd/user, and whether
-# each GitHub runner is in a job. Runs on hotdog; the XPS calls it as `ssh hotdog labstatus`.
+# who holds it, compose containers, the user services under ~/.config/systemd/user, whether each
+# GitHub runner is in a job, and when each timer's job last succeeded. Runs on hotdog; the XPS calls it as `ssh hotdog labstatus`.
 set -u
 
 gpu='null'
@@ -41,8 +41,39 @@ if [ ${#files[@]} -gt 0 ] || [ ${#runners[@]} -gt 0 ]; then
         END { if (n) print "]"; else print "[]" }')
 fi
 
+# When each timer's job last succeeded, and whether that is too long ago. A job whose timer died
+# looks the same to systemctl as one waiting for its turn, so the last success comes from the
+# journal: systemd logs JOB_RESULT=done only when a run finished cleanly, and it outlives a reboot.
+seconds() { systemd-analyze timespan "$1" 2>/dev/null | awk '/μs:/ {print int($2 / 1000000)}'; }
+jobs='[]'
+now=$(date +%s)
+for timer in "$HOME"/.config/systemd/user/*.timer; do
+    [ -e "$timer" ] || continue
+    unit='' state='' since='' every='' delay=0
+    while IFS='=' read -r key value; do
+        case $key in
+            Unit) unit=$value ;;
+            ActiveState) state=$value ;;
+            ActiveEnterTimestamp) since=${value#@} ;;
+            RandomizedDelayUSec) delay=$(seconds "$value") ;;
+            TimersMonotonic) [[ $value =~ OnUnit(Active|Inactive)USec=([^\;]+) ]] && every=$(seconds "${BASH_REMATCH[2]% }") ;;
+            TimersCalendar)
+                [[ $value =~ OnCalendar=([^\;]+) ]] && every=$(systemd-analyze calendar --iterations=2 "${BASH_REMATCH[1]% }" 2>/dev/null \
+                    | sed -nE 's/^ *(Next elapse|Iteration #2): //p' | date -f - +%s 2>/dev/null | awk 'NR == 1 {a = $1} NR == 2 {print $1 - a}') ;;
+        esac
+    done < <(systemctl --user show --timestamp=unix -p Unit,ActiveState,ActiveEnterTimestamp,RandomizedDelayUSec,TimersMonotonic,TimersCalendar "${timer##*/}" 2>/dev/null)
+    [ -n "$unit" ] || continue
+    last=$(journalctl --user "USER_UNIT=$unit" JOB_RESULT=done -r -n 1 -o short-unix --no-pager -q 2>/dev/null | awk '{print int($1)}')
+    # an eighth of the interval, and never under 15 minutes: a daily job gets three hours
+    jobs=$(jq -c --arg name "${unit%.service}" --arg state "$state" --argjson now "$now" --argjson last "${last:-null}" \
+        --argjson since "${since:-null}" --argjson every "${every:-null}" --argjson delay "${delay:-0}" \
+        '. + [{name: $name, last: $last, every: $every, stopped: ($state != "active"),
+               overdue: ($every != null and ($last // $since) != null
+                         and $now - ($last // $since) > $every + $delay + ([$every / 8, 900] | max))}]' <<<"$jobs")
+done
+
 read -r up _ < /proc/uptime
 read -r load _ < /proc/loadavg
 jq -n -c --arg host "$(uname -n)" --argjson up "${up%.*}" --argjson load "$load" --argjson gpu "$gpu" \
-    --argjson containers "${containers:-[]}" --argjson units "$units" \
-    '{host: $host, uptime: $up, load: $load, gpu: $gpu, containers: $containers, units: $units}'
+    --argjson containers "${containers:-[]}" --argjson units "$units" --argjson jobs "$jobs" --argjson now "$now" \
+    '{host: $host, uptime: $up, load: $load, gpu: $gpu, containers: $containers, units: $units, jobs: $jobs, now: $now}'
