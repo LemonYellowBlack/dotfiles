@@ -18,3 +18,11 @@ enabled = false
 prefix = "ctrl+p"
 split_vertical   = ["prefix+backslash", "prefix+percent"]
 split_horizontal = ["prefix+minus", "prefix+double_quote"]
+
+[[keys.command]]
+key = "prefix+m"
+type = "popup"
+command = "exec ~/.local/bin/herdr-move"
+description = "move pane, tab or workspace"
+width = 76
+height = 20

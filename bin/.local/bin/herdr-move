@@ -1,0 +1,719 @@
+#!/usr/bin/env python3
+"""Move a herdr pane, tab or workspace, arrangement and all.
+
+  herdr-move                              choose from a menu (ctrl+p m)
+  herdr-move tab --to velur               to another workspace of this session
+  herdr-move tab --session term           to another session
+  herdr-move workspace w3 --session term  a given one, not the current
+
+Inside a session the panes themselves move, and whatever runs in them keeps
+running. A session is its own server, though, and herdr cannot hand a live
+terminal to another one. So between sessions the arrangement is rebuilt: a
+shell reopens in its folder, an idle Claude is stopped and resumed, and
+anything else stops the move before it starts, unless --force ends it.
+"""
+
+import argparse
+import itertools
+import json
+import os
+import shutil
+import signal
+import socket
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+CLAUDE = Path.home() / ".claude"
+RUNTIME = Path(os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}") / "herdr-move"
+# Only a popup has an active pane under it and none of its own.
+IN_POPUP = "HERDR_ACTIVE_PANE_ID" in os.environ and "HERDR_PANE_ID" not in os.environ
+SHELLS = {"zsh", "bash", "sh", "fish", "dash", "ksh", "nu"}
+# Helpers a prompt leaves running under an idle shell.
+PROMPT = SHELLS | {"gitstatusd", "gitstatusd-linux-x86_64", "starship"}
+
+# Claude's launch options, by how many values follow: "?" at most one, "*" any
+# number. What names or starts a conversation goes. So does what a resumed one
+# restores itself: repeating --model would undo a change made since.
+RESTORED = {"--dangerously-skip-permissions": 0, "--model": 1, "--permission-mode": 1}
+DROP = {
+    "-c": 0, "--continue": 0, "--fork-session": 0, "--allow-account-switch": 0, "--session-id": 1,
+    "-r": "?", "--resume": "?", "-w": "?", "--worktree": "?", "--tmux": 0, "--from-pr": "?",
+}  # fmt: skip
+KEEP = {
+    "--allow-dangerously-skip-permissions": 0, "--ax-screen-reader": 0, "--bare": 0, "--brief": 0,
+    "--chrome": 0, "--no-chrome": 0, "--disable-slash-commands": 0, "--ide": 0, "--restricted": 0,
+    "--safe-mode": 0, "--strict-mcp-config": 0, "--verbose": 0,
+    "--exclude-dynamic-system-prompt-sections": 0,
+    "--agent": 1, "--agents": 1, "--append-system-prompt": 1, "--append-system-prompt-file": 1,
+    "--autocompact": 1, "--debug-file": 1, "--effort": 1, "--fallback-model": 1, "-n": 1,
+    "--name": 1, "--plugin-dir": 1, "--plugin-url": 1, "--remote-control-session-name-prefix": 1,
+    "--setting-sources": 1, "--settings": 1, "--system-prompt": 1, "--system-prompt-file": 1,
+    "--system-prompt-snapshot": 1,
+    "-d": "?", "--debug": "?", "--prompt-suggestions": "?", "--rc": "?", "--remote-control": "?",
+    "--add-dir": "*", "--allowedTools": "*", "--allowed-tools": "*", "--betas": "*",
+    "--disallowedTools": "*", "--disallowed-tools": "*", "--mcp-config": "*", "--tools": "*",
+}  # fmt: skip
+
+
+class Stop(Exception):
+    """Something to tell the user; nothing has been changed unless it says so."""
+
+
+# --- herdr ---------------------------------------------------------------
+
+
+class Herdr:
+    """One session's server, over its socket."""
+
+    ids = itertools.count(1)
+
+    def __init__(self, name, path):
+        self.name, self.path = name, path
+
+    def __call__(self, method, **params):
+        request = {"id": f"move_{next(self.ids)}", "method": method, "params": params}
+        try:
+            with socket.socket(socket.AF_UNIX) as conn:
+                conn.settimeout(20)
+                conn.connect(self.path)
+                conn.sendall(json.dumps(request).encode() + b"\n")
+                reply = conn.makefile("rb").readline()
+        except OSError as err:
+            raise Stop(f"herdr session {self.name} is not answering ({err})") from None
+        reply = json.loads(reply or b'{"error": {"message": "no reply"}}')
+        if "error" in reply:
+            raise Stop(f"herdr refused {method}: {reply['error'].get('message')}")
+        return reply["result"]
+
+    def tabs(self, workspace):
+        return self("tab.list", workspace_id=workspace)["tabs"]
+
+    def workspaces(self):
+        return self("workspace.list")["workspaces"]
+
+
+def sessions():
+    out = subprocess.run(["herdr", "session", "list", "--json"], capture_output=True, text=True)
+    if out.returncode:
+        raise Stop(f"herdr session list failed: {out.stderr.strip()}")
+    return {
+        s["name"]: Herdr(s["name"], s["socket_path"])
+        for s in json.loads(out.stdout)["sessions"]
+        if s["running"]
+    }
+
+
+def pick_session(running, name):
+    if name not in running:
+        raise Stop(f"no running herdr session named {name}; there is {', '.join(running) or 'none'}")
+    return running[name]
+
+
+def here(running, name):
+    """The session to move from: the one named, else the one this runs in."""
+    if name:
+        return pick_session(running, name)
+    path = os.environ.get("HERDR_SOCKET_PATH")
+    for session in running.values():
+        if path and os.path.realpath(path) == os.path.realpath(session.path):
+            return session
+    return pick_session(running, os.environ.get("HERDR_SESSION") or "default")
+
+
+def resolve(source, kind, given):
+    """The id of the pane, tab or workspace meant. A pane that has moved keeps
+    its old id in its environment, so the current one is always looked up."""
+    if given:
+        if kind == "workspace":
+            return find_workspace(source, given)["workspace_id"]
+        source(f"{kind}.get", **{f"{kind}_id": given})
+        return given
+    pane = os.environ.get("HERDR_ACTIVE_PANE_ID") or os.environ.get("HERDR_PANE_ID")
+    if not pane:
+        raise Stop(f"not in a herdr pane, so say which {kind}: herdr-move {kind} ID --from SESSION")
+    return source("pane.get", pane_id=pane)["pane"][f"{kind}_id"]
+
+
+def find_workspace(session, wanted):
+    spaces = session.workspaces()
+    found = [w for w in spaces if w["workspace_id"] == wanted] or [w for w in spaces if w["label"] == wanted]
+    if len(found) != 1:
+        some = ", ".join(f"{w['label']} ({w['workspace_id']})" for w in spaces)
+        raise Stop(f"{'no' if not found else 'more than one'} workspace {wanted} in {session.name}: {some}")
+    return found[0]
+
+
+def detached(session, work):
+    """Runs work where closing a pane cannot reach it. herdr ends whatever runs
+    in a pane it closes, and in a popup whose tab has gone, which would be this.
+    Waits for it, except from a popup: that has to close first, or it puts back
+    the view it opened over. What goes wrong then is a notification."""
+    ours, theirs = os.pipe()
+    signal.signal(signal.SIGHUP, signal.SIG_IGN)
+    sys.stdout.flush()
+    if os.fork():
+        os.close(theirs)
+        if not IN_POPUP and (wrong := os.fdopen(ours).read()):
+            raise Stop(wrong)
+        return
+    os.setsid()
+    if os.fork():  # again, so that nothing in the pane is its parent
+        os._exit(0)
+    try:
+        if IN_POPUP:
+            time.sleep(0.2)
+        work()
+    except Exception as err:
+        wrong = str(err) if isinstance(err, Stop) else repr(err)
+        if IN_POPUP:
+            session("notification.show", title="herdr-move", body=wrong)
+        else:
+            os.write(theirs, wrong.encode())
+    finally:
+        os._exit(0)
+
+
+# --- layout trees --------------------------------------------------------
+
+
+def leaves(node):
+    if node["type"] == "pane":
+        return [node]
+    return leaves(node["first"]) + leaves(node["second"])
+
+
+def first(node):
+    return leaves(node)[0]["pane_id"]
+
+
+def shape(node):
+    """What must survive a move: the splits, their ratios, the pane labels."""
+    if node["type"] == "pane":
+        return node.get("label")
+    return node["direction"], round(node["ratio"], 2), shape(node["first"]), shape(node["second"])
+
+
+def bare(node):
+    """The tree as another server can build it, with a shell in every pane."""
+    if node["type"] == "split":
+        return {**node, "first": bare(node["first"]), "second": bare(node["second"])}
+    cwd = node.get("cwd")
+    kept = {"type": "pane", "cwd": cwd if cwd and os.path.isdir(cwd) else str(Path.home())}
+    return kept | ({"label": node["label"]} if node.get("label") else {})
+
+
+def label_of(tab):
+    """A tab's own name, or None for the number herdr gave it."""
+    return None if tab["label"] == str(tab["number"]) else tab["label"]
+
+
+# --- within a session: the panes themselves move --------------------------
+
+
+def move_live(session, kind, ident, to):
+    """Checks the move and returns what will do it."""
+    if kind == "workspace":
+        raise Stop("a workspace is already in this session; give --session to send it to another")
+    if to == "new":
+        space, target = None, "a new workspace"
+    else:
+        found = find_workspace(session, to)
+        space, target = found["workspace_id"], found["label"]
+    if kind == "pane":
+        return lambda: move_pane(session, ident, space, target)
+    if session("tab.get", tab_id=ident)["tab"]["workspace_id"] == space:
+        raise Stop(f"that tab is already in {target}")
+    return lambda: move_tab(session, ident, space, target)
+
+
+def move_pane(session, ident, space, target):
+    pane = session("pane.get", pane_id=ident)["pane"]
+    unzoom(session, pane["tab_id"])
+    moved = place(session, ident, space, pane.get("label"), None)
+    session("pane.focus", pane_id=moved["pane"]["pane_id"])
+    return f"moved the pane to {target}"
+
+
+def move_tab(session, ident, space, target):
+    tab = session("tab.get", tab_id=ident)["tab"]
+    zoomed = unzoom(session, ident)
+    before = session("layout.export", tab_id=ident)["layout"]
+    root, now = before["root"], {}
+    moved = place(session, first(root), space, None, label_of(tab))
+    now[first(root)] = moved["pane"]["pane_id"]
+    new = moved["pane"]["tab_id"]
+
+    # Top down: each split is made while its first pane still fills the whole
+    # of the space the two share, so the ratios land exactly as they were.
+    def split(node):
+        if node["type"] == "pane":
+            return
+        pane = first(node["second"])
+        dest = {
+            "type": "tab",
+            "tab_id": new,
+            "target_pane_id": now[first(node["first"])],
+            "split": node["direction"],
+            "ratio": node["ratio"],
+        }
+        now[pane] = changed(session("pane.move", pane_id=pane, destination=dest))["pane"]["pane_id"]
+        split(node["first"])
+        split(node["second"])
+
+    try:
+        split(root)
+    except Stop as err:
+        raise Stop(f"{err}\nStopped part way: every pane still runs, some in {target}, the rest in the old tab.") from None
+    focused = now[before["focused_pane_id"]]
+    session("pane.focus", pane_id=focused)
+    if zoomed:
+        session("pane.zoom", pane_id=focused, mode="on")
+    if shape(session("layout.export", tab_id=new)["layout"]["root"]) != shape(root):
+        raise Stop(f"moved the tab to {target}, but herdr changed its arrangement on the way")
+    return f"moved the tab to {target}"
+
+
+def changed(result):
+    result = result["move_result"]
+    if not result["changed"]:
+        raise Stop(f"herdr would not move the pane: {result.get('reason')}")
+    return result
+
+
+def place(session, pane, space, label, tab_label):
+    if space:
+        dest = {"type": "new_tab", "workspace_id": space, "label": tab_label or label}
+    else:
+        dest = {"type": "new_workspace", "label": tab_label or label, "tab_label": tab_label}
+    return changed(session("pane.move", pane_id=pane, destination=dest))
+
+
+def unzoom(session, tab):
+    """herdr moves nothing out of a zoomed tab."""
+    layout = session("layout.export", tab_id=tab)["layout"]
+    if layout["zoomed"]:
+        session("pane.zoom", pane_id=layout["focused_pane_id"], mode="off")
+    return layout["zoomed"]
+
+
+# --- what runs in a pane --------------------------------------------------
+
+
+def argv_of(pid):
+    try:
+        return Path(f"/proc/{pid}/cmdline").read_bytes().decode(errors="replace").split("\0")[:-1]
+    except OSError:
+        return []
+
+
+def processes():
+    """{pid: (parent, name)} for everything running."""
+    found = {}
+    for stat in Path("/proc").glob("[0-9]*/stat"):
+        try:
+            head, _, rest = stat.read_text().rpartition(")")
+        except OSError:
+            continue
+        found[int(stat.parent.name)] = (int(rest.split()[1]), head.split("(", 1)[1])
+    return found
+
+
+def claude_session(pid):
+    try:
+        return json.loads((CLAUDE / "sessions" / f"{pid}.json").read_text())
+    except (OSError, ValueError):
+        return {}
+
+
+def has_conversation(ident):
+    """Whether there is anything to resume: a Claude nobody has spoken to
+    leaves a transcript that --resume refuses."""
+    for file in (CLAUDE / "projects").glob(f"*/{ident}.jsonl"):
+        with file.open(errors="replace") as lines:
+            if any('"type":"assistant"' in line for line in lines):
+                return True
+    return False
+
+
+def relaunch(argv, resuming=True):
+    """Claude's own options, without those that chose the conversation."""
+    drop = DROP | RESTORED if resuming else DROP
+    known = DROP | RESTORED | KEEP
+    kept, rest = [], argv[1:]
+    while rest:
+        word = rest.pop(0)
+        if not word.startswith("-"):
+            continue  # the opening prompt, long since answered
+        flag, joined, _ = word.partition("=")
+        if flag not in known:
+            raise Stop(f"started with {flag}, which herdr-move does not know")
+        count = known[flag]
+        most = 0 if joined else {"?": 1, "*": len(rest)}.get(count, count)
+        values = []
+        # A fixed value is taken as it is; an optional one ends at the next flag.
+        while rest and len(values) < most and (count == 1 or not rest[0].startswith("-")):
+            values.append(rest.pop(0))
+        if flag not in drop:
+            kept += [word, *values]
+    return kept
+
+
+class Pane:
+    """A pane to rebuild in another session, and what it takes."""
+
+    def __init__(self, session, node, statuses, table, force):
+        self.session, self.id = session, node["pane_id"]
+        self.cwd = node.get("cwd") or "?"
+        self.claude = self.problem = None
+        self.ends = []
+        info = session("pane.process_info", pane_id=self.id)["process_info"]
+        shell, front = info.get("shell_pid"), info.get("foreground_process_group_id")
+        words = argv_of(shell)
+        is_shell = bool(words) and os.path.basename(words[0]).lstrip("-") in SHELLS
+        plain = is_shell and all(w.startswith("-") and w != "-c" for w in words[1:])
+        # herdr-move typed into the pane it is moving is not in its own way.
+        at_prompt = plain and front in (shell, os.getpgrp())
+        words = argv_of(front)
+        if plain and words and os.path.basename(words[0]) == "claude":
+            self.take_claude(front, words, statuses.get(self.id))
+        elif not at_prompt:
+            self.ends.append(" ".join(words)[:60] or "something")
+        own = {front, os.getpid(), os.getpgrp()}
+        self.ends += [
+            f"{table[p][1]} (background job)"
+            for p in table
+            if plain and table[p][0] == shell and p not in own and table[p][1] not in PROMPT
+        ]
+        if self.ends and not force:
+            self.problem = f"{', '.join(self.ends)} is running, and would end"
+
+    def take_claude(self, pid, argv, status):
+        session = claude_session(pid)
+        self.claude = pid
+        self.conversation = session.get("sessionId")
+        folder = session.get("cwd") or os.readlink(f"/proc/{pid}/cwd")
+        self.resuming = bool(self.conversation) and has_conversation(self.conversation)
+        # A resumed Claude goes back into its own worktree, but only from the
+        # main checkout. One with nothing to resume has to be told which.
+        self.folder, _, tree = folder.partition("/.claude/worktrees/")
+        self.tree = ["--worktree", tree.split("/")[0]] if tree and not self.resuming else []
+        if not self.conversation:
+            self.problem = "Claude has not finished starting"
+        elif session.get("status") == "shell":
+            self.problem = "Claude has a command running in the background"
+        elif status not in ("idle", "done") or session.get("status") not in (None, "idle"):
+            self.problem = f"Claude is {'waiting on you' if status == 'blocked' else 'working'}"
+        else:
+            try:
+                self.options = relaunch(argv, self.resuming)
+            except Stop as err:
+                self.problem = f"Claude was {err}"
+        self.program = argv[0]
+
+    def __str__(self):
+        cwd = self.cwd.replace(str(Path.home()), "~", 1)
+        if self.problem:
+            return f"{cwd}: {self.problem}"
+        if self.claude:
+            return f"{cwd}: Claude, stopped and {'resumed' if self.resuming else 'started afresh'}"
+        return f"{cwd}: {'ends ' + ', '.join(self.ends) if self.ends else 'a new shell'}"
+
+    # Claude, stopped here and started again there.
+
+    def stop(self):
+        """Ends Claude the way closing its terminal would. Not /exit, which
+        deletes a clean worktree on the way out."""
+        if claude_session(self.claude).get("status") not in (None, "idle"):
+            return "it started working again"
+        os.kill(self.claude, signal.SIGTERM)
+        for _ in range(100):
+            if not os.path.exists(f"/proc/{self.claude}"):
+                return None
+            time.sleep(0.15)
+        return "it did not stop"
+
+    def command(self):
+        resume = ["--resume", self.conversation] if self.resuming else self.tree
+        return [self.program, *resume, *self.options]
+
+    def start(self, dest, pane):
+        # Typed as a path, not a command line: the options can hold anything.
+        RUNTIME.mkdir(mode=0o700, parents=True, exist_ok=True)
+        self.plan = RUNTIME / f"{self.conversation}.json"
+        self.plan.write_text(json.dumps({"cwd": self.folder, "argv": self.command()}))
+        text = f" {Path(__file__).resolve()} --start {self.plan}"
+        dest("pane.send_input", pane_id=pane, text=text, keys=["enter"])
+
+    def started(self, dest, pane):
+        """Whether Claude is up there: running, and known to herdr as itself.
+        None once it has come and gone."""
+        # Before looking at the pane, or a start in between reads as an exit.
+        taken = not self.plan.exists()
+        info = dest("pane.process_info", pane_id=pane)["process_info"]
+        agent = dest("pane.get", pane_id=pane)["pane"]
+        pid = info.get("foreground_process_group_id")
+        if taken and pid == info.get("shell_pid"):
+            return None
+        if agent.get("agent") != "claude" or agent["agent_status"] == "unknown":
+            return False
+        # Waiting on a question, such as trusting the folder, comes before the
+        # conversation is opened, so there is no session to compare yet.
+        opened = claude_session(pid).get("sessionId")
+        return agent["agent_status"] == "blocked" or opened is not None
+
+
+def start(file):
+    """Runs in the new pane, and becomes Claude."""
+    plan = json.loads(Path(file).read_text())
+    os.unlink(file)
+    os.chdir(plan["cwd"])
+    program = shutil.which(plan["argv"][0]) or plan["argv"][0]
+    os.execv(program, plan["argv"])
+
+
+# --- between sessions: rebuilt there, then closed here ---------------------
+
+
+def attempt(step, *args):
+    """What step returns, or what herdr said, for the report."""
+    try:
+        return step(*args)
+    except Stop as err:
+        return str(err)
+
+
+class Rebuild:
+    def __init__(self, source, kind, ident, dest, to, force):
+        self.source, self.kind, self.id, self.dest = source, kind, ident, dest
+        if kind == "pane":
+            node = source("pane.get", pane_id=ident)["pane"]
+            root = source("layout.export", pane_id=ident)["layout"]["root"]
+            node = next(leaf for leaf in leaves(root) if leaf["pane_id"] == node["pane_id"])
+            self.tabs = [(node.get("label"), {"root": node, "zoomed": False, "focused_pane_id": node["pane_id"]})]
+            space = source("pane.get", pane_id=ident)["pane"]["workspace_id"]
+        else:
+            tabs = source.tabs(ident) if kind == "workspace" else [source("tab.get", tab_id=ident)["tab"]]
+            self.tabs = [(label_of(t), source("layout.export", tab_id=t["tab_id"])["layout"]) for t in tabs]
+            space = tabs[0]["workspace_id"]
+        self.label = source("workspace.get", workspace_id=space)["workspace"]["label"]
+        self.space = None
+        if kind == "workspace":
+            if to not in (None, "new"):
+                raise Stop("a workspace stays whole: leave out --to")
+        elif to and to != "new":
+            self.space = find_workspace(dest, to)
+        elif not to:
+            same = [w for w in dest.workspaces() if w["label"] == self.label]
+            self.space = same[0] if len(same) == 1 else None
+
+        statuses = {a["pane_id"]: a["agent_status"] for a in source("agent.list")["agents"]}
+        table = processes()
+        self.panes = [
+            Pane(source, leaf, statuses, table, force) for _, tab in self.tabs for leaf in leaves(tab["root"])
+        ]
+
+    @property
+    def problems(self):
+        return [p for p in self.panes if p.problem]
+
+    def __str__(self):
+        where = f"workspace {self.space['label']}" if self.space else f"a new workspace, {self.label}"
+        head = f"{self.kind} to {where} in session {self.dest.name}"
+        return "\n".join([head, *(f"  {p}" for p in self.panes)])
+
+    def run(self):
+        """Everything but closing what was moved, which is finish."""
+        if self.problems:
+            raise Stop("nothing was moved:\n" + "\n".join(f"  {p}" for p in self.problems))
+        there = self.build()
+        # From here a Claude may be stopped and not yet back.
+        signal.signal(signal.SIGINT, signal.SIG_IGN)
+        waiting, failed = {}, {}
+        for pane in (p for p in self.panes if p.claude):
+            why = pane.stop() or attempt(pane.start, self.dest, there[pane.id])
+            if why:
+                failed[pane.id] = why
+            else:
+                waiting[pane.id] = pane
+        deadline = time.time() + 60
+        while waiting and time.time() < deadline:
+            time.sleep(0.5)
+            for ident, pane in list(waiting.items()):
+                up = attempt(pane.started, self.dest, there[ident])
+                if up is False:
+                    continue  # still loading
+                del waiting[ident]
+                if up is not True:
+                    failed[ident] = up or "it did not come back"
+        for ident, pane in waiting.items():
+            failed[ident] = "it did not come back"
+            pane.plan.unlink(missing_ok=True)  # or it could still start, late
+        self.there, self.failed = there, failed
+
+    def build(self):
+        """The same arrangement over there, all shells. Undone if any of it
+        fails, so until this returns nothing here has been touched."""
+        dest, there, made, empty = self.dest, {}, [], None
+        try:
+            space = self.space
+            if not space:
+                cwd = bare(leaves(self.tabs[0][1]["root"])[0])["cwd"]
+                new = dest("workspace.create", cwd=cwd, label=self.label, focus=False)
+                space, empty = new["workspace"], new["tab"]["tab_id"]
+                made.append(("workspace", space["workspace_id"]))
+            for label, tab in self.tabs:
+                # A new workspace comes with a tab; the first takes its place.
+                at = {"tab_id": empty} if empty else {"workspace_id": space["workspace_id"]}
+                empty = None
+                built = dest("layout.apply", root=bare(tab["root"]), tab_label=label, focus=False, **at)["layout"]
+                if self.space:
+                    made.append(("tab", built["tab_id"]))
+                ids = [leaf["pane_id"] for leaf in leaves(built["root"])]
+                there |= zip([leaf["pane_id"] for leaf in leaves(tab["root"])], ids, strict=True)
+        except Stop as err:
+            for kind, ident in reversed(made):
+                dest(f"{kind}.close", **{f"{kind}_id": ident})
+            raise Stop(f"{err}\nNothing was moved.") from None
+        self.wait_for_prompts(there)
+        return there
+
+    def wait_for_prompts(self, there):
+        """A shell still reading its rc files can lose what is typed at it."""
+        want = [there[p.id] for p in self.panes if p.claude]
+        for _ in range(40):
+            if all(self.dest("pane.read", pane_id=p, source="visible")["read"]["text"].strip() for p in want):
+                break
+            time.sleep(0.25)
+        time.sleep(0.3 if want else 0)
+
+    def finish(self):
+        there, failed = self.there, self.failed
+        for _, tab in self.tabs:
+            focus = there[tab["focused_pane_id"]]
+            if tab["zoomed"]:
+                self.dest("pane.zoom", pane_id=focus, mode="on")
+        if not failed:
+            self.source(f"{self.kind}.close", **{f"{self.kind}_id": self.id})
+            return
+        # What did not make it stays here, and leaves no empty copy there.
+        for pane in self.panes:
+            if pane.id in failed:
+                self.dest("pane.close", pane_id=there[pane.id])
+            else:
+                self.source("pane.close", pane_id=pane.id)
+
+    def report(self):
+        failed = self.failed
+        by_id = {p.id: p for p in self.panes}
+        done = f"moved the {self.kind} to session {self.dest.name}"
+        if not failed:
+            return f"{done}; to see it: herdr session attach {self.dest.name}"
+        lines = [f"{done}, except:"]
+        for ident, why in failed.items():
+            pane = by_id[ident]
+            lines.append(f"  Claude in {pane.folder}: {why}. Its pane is still here.")
+            if why != "it did not stop" and pane.resuming:
+                lines.append(f"  cd {pane.folder} && claude --resume {pane.conversation}")
+        return "\n".join(lines)
+
+
+# --- the menu -------------------------------------------------------------
+
+
+def choose(prompt, rows):
+    """One of [(text, value)], through fzf. Escape leaves."""
+    lines = "\n".join(f"{i}\t{text}" for i, (text, _) in enumerate(rows))
+    args = ["fzf", "--delimiter=\t", "--with-nth=2..", "--layout=reverse", "--info=hidden", f"--prompt={prompt} "]
+    out = subprocess.run(args, input=lines, stdout=subprocess.PIPE, text=True)
+    if out.returncode:
+        sys.exit(0)
+    return rows[int(out.stdout.split("\t")[0])][1]
+
+
+def menu(source, running):
+    kind = choose("move this", [(k, k) for k in ("tab", "pane", "workspace")])
+    ident = resolve(source, kind, None)
+    others = [s for s in running.values() if s is not source]
+    rows = []
+    if kind != "workspace":
+        current = resolve(source, "workspace", None)
+        rows += [(w["label"], (None, w["workspace_id"])) for w in source.workspaces() if w["workspace_id"] != current]
+        rows.append(("new workspace", (None, "new")))
+    for other in others:
+        if kind == "workspace":
+            rows.append((f"session {other.name}", (other, None)))
+            continue
+        rows += [(f"session {other.name}: {w['label']}", (other, w["workspace_id"])) for w in other.workspaces()]
+        rows.append((f"session {other.name}: new workspace", (other, "new")))
+    if not rows:
+        raise Stop("there is no other session to send a workspace to")
+    dest, to = choose(f"{kind} to", rows)
+    if not dest:
+        return detached(source, move_live(source, kind, ident, to))
+    plan = Rebuild(source, kind, ident, dest, to, force=False)
+    if not plan.problems:
+        print(f"{plan}\n")
+        if input("enter to move, n to cancel: ").strip().lower().startswith("n"):
+            sys.exit(0)
+        print("moving…")
+    plan.run()
+    if plan.failed:
+        print(plan.report())
+        input("\nenter to close ")
+        return detached(source, plan.finish)
+
+    def finish():
+        plan.finish()
+        source("notification.show", title="herdr-move", body=plan.report())
+
+    detached(source, finish)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("kind", nargs="?", choices=["pane", "tab", "workspace"])
+    parser.add_argument("id", nargs="?", help="default: the one this runs in")
+    parser.add_argument("--to", metavar="WORKSPACE", help='label or id, or "new"')
+    parser.add_argument("--session", help="send it to this session")
+    parser.add_argument("--from", dest="source", metavar="SESSION", help="default: the one this runs in")
+    parser.add_argument("--force", action="store_true", help="between sessions, end programs that cannot move")
+    parser.add_argument("-n", "--dry-run", action="store_true", help="between sessions, only say what would happen")
+    parser.add_argument("--start", help=argparse.SUPPRESS)
+    args = parser.parse_args()
+    if args.start:
+        return start(args.start)
+
+    popup = not args.kind
+    try:
+        running = sessions()
+        source = here(running, args.source)
+        if popup:
+            menu(source, running)
+        else:
+            ident = resolve(source, args.kind, args.id)
+            dest = pick_session(running, args.session) if args.session else source
+            if dest is not source:
+                plan = Rebuild(source, args.kind, ident, dest, args.to, args.force)
+                if args.dry_run:
+                    return print(plan)
+                plan.run()
+                # Said first: the pane this was typed into may be one that closes.
+                print(plan.report(), flush=True)
+                detached(source, plan.finish)
+                sys.exit(1 if plan.failed else 0)
+            elif args.to:
+                print(move_live(source, args.kind, ident, args.to)())
+            else:
+                raise Stop("say where: --to WORKSPACE, or --session SESSION")
+    except Stop as err:
+        print(err, file=sys.stderr)
+        if popup:
+            input("\nenter to close ")
+        sys.exit(1)
+    except KeyboardInterrupt:
+        sys.exit(130)
+
+
+main()
